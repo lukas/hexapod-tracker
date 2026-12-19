@@ -30,6 +30,7 @@ def test_selects_supported_rate_instead_of_first_format(monkeypatch, requested, 
     selected = camera._select_format(SimpleNamespace(formats=lambda: formats))
     assert selected.rate == expected
     assert camera.fps == expected
+    assert camera._selected_image_size_px == (1280, 720)
 
 
 def _range(min_rate, max_rate, duration):

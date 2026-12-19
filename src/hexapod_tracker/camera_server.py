@@ -656,7 +656,7 @@ class CameraWorker:
             with self._condition:
                 if self._stop.is_set():
                     return
-                if self._paused.is_set():
+                if self._paused.is_set() or self._published.received_unix is None:
                     continue
                 self.status.detection_error = None
                 self._tag_corners = corners
@@ -670,6 +670,9 @@ class CameraWorker:
             self.status.state = state
             self.status.native_luma_available = False
             self.status.error = message
+            self._tag_corners = {}
+            self._detection_source = None
+            self.status.tag_ids = []
             placeholder = placeholder_jpeg(self.index, message)
             self._published = PublishedFrame(placeholder, placeholder, None, None, None, self.status.frames, None, None, None, "unavailable")
             self._condition.notify_all()
@@ -747,6 +750,10 @@ class CameraWorker:
                 received_unix, received_monotonic = time.time(), time.monotonic()
                 if not ok or frame is None:
                     self.status.consecutive_failures += 1
+                    mode_error = getattr(cap, "mode_error", None)
+                    if mode_error is not None:
+                        self._set_waiting(mode_error, "mode_mismatch")
+                        break
                     if self.status.consecutive_failures >= 3:
                         # Keep the backend's own reason. A mistyped --device-id
                         # otherwise reads as a flaky camera rather than a

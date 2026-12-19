@@ -85,10 +85,10 @@ def test_saved_lab_capture_profile_keeps_modes_and_calibration_together():
 
 
 def test_native_snapshots_preserve_full_nv12_planes():
-    worker = CameraWorker(0, 4, 4, 30.0, 10.0, 82, native_avfoundation=True)
+    worker = CameraWorker(0, 4, 4, 30.0, 10.0, 82)
     y = np.arange(24, dtype=np.uint8).reshape(4, 6)
     uv = np.arange(12, dtype=np.uint8).reshape(2, 3, 2)
-    worker._native_planes = (y, uv)
+    worker._publish(b"raw", b"jpeg", (y, uv))
 
     png, width, height = worker.native_luma_snapshot()
     decoded = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_GRAYSCALE)

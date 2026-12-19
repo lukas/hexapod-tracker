@@ -11,6 +11,7 @@ This is camera I/O only.  It has no robot-control or network-control paths.
 from __future__ import annotations
 
 import ctypes
+from dataclasses import dataclass
 import sys
 import threading
 import time
@@ -96,6 +97,15 @@ if _frameworks_available():
                 owner._set_callback_error(str(error))
 
 
+@dataclass(frozen=True)
+class NativeFrame:
+    sequence: int
+    received_unix: float
+    received_monotonic: float
+    planes: tuple[np.ndarray, np.ndarray]
+    timestamp_source: str = "avfoundation-callback-receipt"
+
+
 class AVFoundationYuvCapture:
     """Small ``cv2.VideoCapture``-compatible native 420v adapter."""
 
@@ -130,8 +140,8 @@ class AVFoundationYuvCapture:
         self._thread: threading.Thread | None = None
         self._sequence = 0
         self._read_sequence = 0
-        self._latest_planes: tuple[np.ndarray, np.ndarray] | None = None
-        self._last_read_planes: tuple[np.ndarray, np.ndarray] | None = None
+        self._latest_packet: NativeFrame | None = None
+        self._last_read_packet: NativeFrame | None = None
         self._session: Any | None = None
         self._output: Any | None = None
         self._delegate: Any | None = None
@@ -402,6 +412,7 @@ class AVFoundationYuvCapture:
             self._condition.notify_all()
 
     def _accept_sample_buffer(self, sample_buffer: Any) -> None:
+        received_unix, received_monotonic = time.time(), time.monotonic()
         pixel_buffer = CM.CMSampleBufferGetImageBuffer(sample_buffer)
         Quartz.CVPixelBufferLockBaseAddress(
             pixel_buffer, Quartz.kCVPixelBufferLock_ReadOnly
@@ -444,9 +455,10 @@ class AVFoundationYuvCapture:
             )
 
         with self._condition:
-            self._latest_planes = (y, uv)
+            y.flags.writeable = uv.flags.writeable = False
             self.capture_image_size_px = (width, height)
             self._sequence += 1
+            self._latest_packet = NativeFrame(self._sequence, received_unix, received_monotonic, (y, uv))
             self._condition.notify_all()
 
     def _frame_from_planes(
@@ -497,15 +509,19 @@ class AVFoundationYuvCapture:
                     )
                     return False, None
                 self._condition.wait(remaining)
-            if self._latest_planes is None or self._sequence <= self._read_sequence:
+            if self._latest_packet is None or self._sequence <= self._read_sequence:
                 return False, None
             self._read_sequence = self._sequence
-            y, uv = self._latest_planes
+            self._last_read_packet = self._latest_packet
+            y, uv = self._last_read_packet.planes
             # Each callback allocates new arrays, so these references remain
             # immutable and valid while a consumer exports this exact frame.
-            self._last_read_planes = (y, uv)
         self.last_error = None
         return True, self._frame_from_planes(y, uv)
+
+    def native_packet(self) -> NativeFrame | None:
+        """Receipt metadata and planes of exactly the frame returned by read()."""
+        return self._last_read_packet
 
     def native_planes(self) -> tuple[np.ndarray, np.ndarray] | None:
         """Return the full-resolution Y and interleaved UV planes last read.
@@ -513,7 +529,7 @@ class AVFoundationYuvCapture:
         The arrays are the unscaled 8-bit video-range NV12 data delivered by
         AVFoundation.  Callers must treat them as read-only.
         """
-        return self._last_read_planes
+        return None if self._last_read_packet is None else self._last_read_packet.planes
 
     def capture_info(self) -> dict[str, object]:
         return {
@@ -544,4 +560,4 @@ class AVFoundationYuvCapture:
             self._thread.join(timeout=3.0)
         self.detection_gray = None
         self.tracking_gray = None
-        self._last_read_planes = None
+        self._last_read_packet = None

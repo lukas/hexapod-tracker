@@ -1,5 +1,6 @@
 """Health rollup and the Robot Lab mode hint on the multi-camera server."""
 from types import SimpleNamespace
+from dataclasses import replace
 
 import pytest
 
@@ -112,12 +113,11 @@ def test_frame_age_is_none_before_the_first_frame_and_measured_after():
     import threading
     import time
 
-    worker = cs.CameraWorker.__new__(cs.CameraWorker)
-    worker._condition = threading.Condition()
-    worker._last_frame_at = None
+    worker = cs.CameraWorker(0, 640, 480, 30, 10, 82)
+    worker._published = replace(worker._published, received_monotonic=None)
     assert worker.frame_age_s() is None
 
-    worker._last_frame_at = time.monotonic() - 0.5
+    worker._published = replace(worker._published, received_monotonic=time.monotonic() - 0.5)
     age = worker.frame_age_s()
     assert age is not None and 0.4 < age < 0.7
 
@@ -210,12 +210,10 @@ def test_preview_jpeg_serves_the_cache_unless_a_smaller_width_is_asked_for():
     import cv2
     import numpy as np
 
-    worker = cs.CameraWorker.__new__(cs.CameraWorker)
-    worker._condition = threading.Condition()
+    worker = cs.CameraWorker(0, 640, 480, 30, 10, 82)
     worker.jpeg_quality = 70
     frame = np.full((360, 640, 3), 128, dtype=np.uint8)
-    worker._preview_frame = frame
-    worker._jpeg = b'cached-bytes'
+    worker._published = replace(worker._published, preview=frame, jpeg=b'cached-bytes')
 
     # No width, or one no smaller than the frame: the cached encode is reused.
     assert worker.preview_jpeg(None) == b'cached-bytes'
@@ -232,23 +230,20 @@ def test_preview_jpeg_serves_the_cache_unless_a_smaller_width_is_asked_for():
 def test_preview_jpeg_falls_back_when_no_frame_has_arrived():
     import threading
 
-    worker = cs.CameraWorker.__new__(cs.CameraWorker)
-    worker._condition = threading.Condition()
+    worker = cs.CameraWorker(0, 640, 480, 30, 10, 82)
     worker.jpeg_quality = 70
-    worker._preview_frame = None
-    worker._jpeg = b'placeholder'
+    worker._published = replace(worker._published, preview=None, jpeg=b'placeholder')
     assert worker.preview_jpeg(256) == b'placeholder'
 
 
 def test_captured_unix_is_none_before_the_first_frame():
     import threading
 
-    worker = cs.CameraWorker.__new__(cs.CameraWorker)
-    worker._condition = threading.Condition()
-    worker._last_frame_unix = None
+    worker = cs.CameraWorker(0, 640, 480, 30, 10, 82)
+    worker._published = replace(worker._published, received_unix=None)
     assert worker.captured_unix() is None
 
-    worker._last_frame_unix = 1788985741.5
+    worker._published = replace(worker._published, received_unix=1788985741.5)
     assert worker.captured_unix() == 1788985741.5
 
 

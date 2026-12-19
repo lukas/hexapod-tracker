@@ -25,6 +25,7 @@ import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
+from types import SimpleNamespace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -193,7 +194,7 @@ def annotate_tag_corners(
     if captured_clock is not None:
         cv2.putText(
             frame,
-            f"captured {captured_clock}",
+            f"received {captured_clock}",
             (12, 57),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.62,
@@ -326,6 +327,36 @@ def placeholder_jpeg(index: int, message: str) -> bytes:
     return encoded.tobytes()
 
 
+@dataclass(frozen=True)
+class PublishedFrame:
+    raw_jpeg: bytes
+    jpeg: bytes
+    preview: np.ndarray | None
+    image: np.ndarray | None
+    native_planes: tuple[np.ndarray, np.ndarray] | None
+    sequence: int
+    received_unix: float | None
+    received_monotonic: float | None
+    published_unix: float | None
+    timestamp_source: str
+    capture_sequence: int | None = None
+
+    def headers(self) -> dict[str, str]:
+        result = {"X-Frame-Sequence": str(self.sequence),
+                  "X-Frame-Timestamp-Source": self.timestamp_source,
+                  "X-Sensor-PTS": "unavailable"}
+        if self.capture_sequence is not None:
+            result["X-Frame-Capture-Sequence"] = str(self.capture_sequence)
+        if self.received_unix is not None:
+            result["X-Frame-Received-Unix"] = f"{self.received_unix:.6f}"
+            # Compatibility alias, explicitly qualified by Timestamp-Source.
+            result["X-Frame-Captured-Unix"] = result["X-Frame-Received-Unix"]
+            result["X-Frame-Age-Seconds"] = f"{max(0, time.monotonic()-self.received_monotonic):.3f}"
+        if self.published_unix is not None:
+            result["X-Frame-Published-Unix"] = f"{self.published_unix:.6f}"
+        return result
+
+
 @dataclass
 class CameraStatus:
     index: int
@@ -356,6 +387,7 @@ class CameraStatus:
     tag_ids: list[int] = field(default_factory=list)
     last_frame_age_s: float | None = None
     error: str | None = None
+    detection_error: str | None = None
 
 
 class CameraWorker:
@@ -391,7 +423,6 @@ class CameraWorker:
         self.capture_size = capture_size
         self.detect_interval_s = float(detect_interval_s)
         self._last_detect_at: float | None = None
-        self._last_detect_corners: dict[int, np.ndarray] = {}
         self.width = width
         self.height = height
         self.fps = fps
@@ -432,26 +463,26 @@ class CameraWorker:
             output_fps=output_fps,
             rotation_degrees=180 if rotate_180 else 0,
         )
-        self._jpeg = placeholder_jpeg(index, "waiting for frames")
-        # Kept un-encoded so a client on a slow link can ask for a narrower
-        # frame without the server guessing a single size for everyone.
-        self._preview_frame: np.ndarray | None = None
-        self._last_frame_unix: float | None = None
-        self._raw_jpeg = self._jpeg
-        self._native_planes: tuple[np.ndarray, np.ndarray] | None = None
+        placeholder = placeholder_jpeg(index, "waiting for frames")
         self._tag_corners: dict[int, np.ndarray] = {}
-        self._last_frame_at: float | None = None
         self._condition = threading.Condition()
         self._stop = threading.Event()
         self._paused = threading.Event()
         self._released_device = threading.Event()
         self._thread = threading.Thread(target=self._run, name=f"camera-{index}", daemon=True)
+        self._published = PublishedFrame(placeholder, placeholder, None, None, None, 0, None, None, None, "unavailable")
+        self._detection_source: PublishedFrame | None = None
+        self._detection_thread = threading.Thread(target=self._detect_loop, name=f"camera-tags-{index}", daemon=True)
+
 
     def start(self) -> None:
+        self._detection_thread.start()
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        with self._condition:
+            self._condition.notify_all()
 
     def pause_capture(self) -> None:
         """Release the device so another process can open it.
@@ -485,147 +516,162 @@ class CameraWorker:
         """Block until the capture loop has let the device go."""
 
         return self._released_device.wait(timeout)
-        self._thread.join(timeout=3.0)
+
+    def frame_packet(self) -> PublishedFrame:
+        with self._condition:
+            return self._published
+
+    def frame_response(self, kind: str, width: int | None = None) -> tuple[bytes, dict[str, str]] | None:
+        packet = self.frame_packet()
+        headers = {}
+        if kind == "preview":
+            body = packet.jpeg
+            if width is not None and packet.preview is not None and width < packet.preview.shape[1]:
+                ok, encoded = cv2.imencode(".jpg", downscale_preview(packet.preview, width), [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality])
+                if not ok:
+                    raise RuntimeError("preview JPEG encoding failed")
+                body = encoded.tobytes()
+        elif kind == "raw":
+            body = packet.raw_jpeg
+        else:
+            if packet.native_planes is None:
+                return None
+            y, uv = packet.native_planes
+            headers.update({"X-Frame-Width": str(y.shape[1]), "X-Frame-Height": str(y.shape[0])})
+            if kind == "luma":
+                ok, encoded = cv2.imencode(".png", y, [cv2.IMWRITE_PNG_COMPRESSION, 3])
+                if not ok:
+                    raise RuntimeError("native PNG encoding failed")
+                body = encoded.tobytes()
+            elif kind == "nv12":
+                body = y.tobytes() + uv.tobytes()
+            else:
+                raise ValueError(kind)
+        return body, {**packet.headers(), **headers}
 
     def preview_jpeg(self, width: int | None = None) -> bytes:
-        """Return the current preview, optionally re-encoded narrower.
-
-        Bytes per frame, not frame rate, is what limits a viewer on a
-        constrained link: the page requests the next frame only once the last
-        one arrives, so halving the width roughly doubles the achievable rate.
-        Serving the cached encode unchanged keeps the common case free.
-        """
-
-        with self._condition:
-            cached = self._jpeg
-            frame = None if self._preview_frame is None else self._preview_frame
-        if width is None or frame is None or width >= frame.shape[1]:
-            return cached
-        smaller = downscale_preview(frame, width)
-        ok, encoded = cv2.imencode(
-            ".jpg", smaller, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality]
-        )
-        return encoded.tobytes() if ok else cached
+        return self.frame_response("preview", width)[0]
 
     def captured_unix(self) -> float | None:
-        """Wall-clock time the last published frame was captured."""
-
-        with self._condition:
-            return self._last_frame_unix
+        """Compatibility alias for receipt time, never sensor exposure time."""
+        return self.frame_packet().received_unix
 
     def frame_age_s(self) -> float | None:
-        """Seconds since the last delivered frame, or None before the first.
-
-        The matching CameraStatus field is only ever populated by snapshot(),
-        so read this rather than status.last_frame_age_s, which stays None.
-        """
-
-        with self._condition:
-            if self._last_frame_at is None:
-                return None
-            return round(time.monotonic() - self._last_frame_at, 3)
+        packet = self.frame_packet()
+        return None if packet.received_monotonic is None else round(time.monotonic() - packet.received_monotonic, 3)
 
     def snapshot(self) -> tuple[bytes, dict[str, Any]]:
         with self._condition:
+            packet = self._published
             status = asdict(self.status)
-            age = self.frame_age_s()
-            if age is not None:
-                status["last_frame_age_s"] = age
-            return self._jpeg, status
+            status.update(last_frame_age_s=self.frame_age_s(),
+                          frame_received_unix=packet.received_unix,
+                          frame_published_unix=packet.published_unix,
+                          frame_timestamp_source=packet.timestamp_source,
+                          capture_sequence=packet.capture_sequence, sensor_pts=None,
+                          detection_frame_sequence=None if self._detection_source is None else self._detection_source.sequence,
+                          detection_frame_age_s=None if self._detection_source is None else time.monotonic() - self._detection_source.received_monotonic)
+            return packet.jpeg, status
 
     def raw_snapshot(self) -> bytes:
-        with self._condition:
-            return self._raw_jpeg
+        return self.frame_packet().raw_jpeg
 
     def native_luma_snapshot(self) -> tuple[bytes, int, int] | None:
-        """Encode the unscaled native luminance plane as a lossless PNG."""
-        with self._condition:
-            planes = self._native_planes
-        if planes is None:
-            return None
-        y = planes[0]
-        ok, encoded = cv2.imencode(
-            ".png", y, [cv2.IMWRITE_PNG_COMPRESSION, 3]
-        )
-        if not ok:
-            return None
-        return encoded.tobytes(), int(y.shape[1]), int(y.shape[0])
+        response = self.frame_response("luma")
+        return None if response is None else (response[0], int(response[1]["X-Frame-Width"]), int(response[1]["X-Frame-Height"]))
 
     def native_nv12_snapshot(self) -> tuple[bytes, int, int] | None:
-        """Pack the exact unscaled AVFoundation Y and UV planes as NV12."""
-        with self._condition:
-            planes = self._native_planes
-        if planes is None:
-            return None
-        y, uv = planes
-        height, width = y.shape
-        return y.tobytes() + uv.tobytes(), int(width), int(height)
+        response = self.frame_response("nv12")
+        return None if response is None else (response[0], int(response[1]["X-Frame-Width"]), int(response[1]["X-Frame-Height"]))
 
     def pose_snapshot(self) -> dict[str, Any]:
         """Return one coherent set of corners and capture metadata for fusion."""
         with self._condition:
-            age = None
-            if self._last_frame_at is not None:
-                age = time.monotonic() - self._last_frame_at
+            source = self._detection_source
+            age = None if source is None else time.monotonic() - source.received_monotonic
+            size = (self.width, self.height) if source is None or source.image is None else source.image.shape[1::-1]
             return {
                 "index": self.index,
-                "width": self.status.reported_width or self.width,
-                "height": self.status.reported_height or self.height,
+                "width": size[0],
+                "height": size[1],
                 "frame_age_s": age,
+                "frame_sequence": None if source is None else source.sequence,
+                "received_unix": None if source is None else source.received_unix,
+                "timestamp_source": None if source is None else source.timestamp_source,
                 "tags": {
                     tag_id: corners.copy() for tag_id, corners in self._tag_corners.items()
                 },
             }
 
-    def wait_for_frame(
-        self,
-        previous_frames: int,
-        timeout: float = 1.0,
-        raw: bool = False,
-    ) -> tuple[bytes, int]:
+    def wait_for_packet(self, previous_frames: int, timeout: float = 1.0) -> PublishedFrame:
         with self._condition:
-            if self.status.frames == previous_frames:
-                self._condition.wait(timeout=timeout)
-            jpeg = self._raw_jpeg if raw else self._jpeg
-            return jpeg, self.status.frames
+            self._condition.wait_for(lambda: self._stop.is_set() or self._published.sequence != previous_frames, timeout)
+            return self._published
 
     def _publish(
-        self,
-        raw_jpeg: bytes,
-        jpeg: bytes,
-        tag_ids: list[int],
-        tag_corners: dict[int, np.ndarray],
+        self, raw_jpeg: bytes, jpeg: bytes,
         native_planes: tuple[np.ndarray, np.ndarray] | None = None,
+        *, received_unix: float | None = None, received_monotonic: float | None = None,
+        timestamp_source: str = "publication", preview: np.ndarray | None = None,
+        image: np.ndarray | None = None, capture_sequence: int | None = None,
     ) -> None:
+        now, mono = time.time(), time.monotonic()
+        packet = PublishedFrame(raw_jpeg, jpeg, preview, image, native_planes,
+            self.status.frames + 1, now if received_unix is None else received_unix,
+            mono if received_monotonic is None else received_monotonic, now, timestamp_source, capture_sequence)
         with self._condition:
-            self._raw_jpeg = raw_jpeg
-            self._jpeg = jpeg
-            self.status.frames += 1
-            self.status.tag_ids = tag_ids
-            self._tag_corners = {
-                tag_id: corners.copy() for tag_id, corners in tag_corners.items()
-            }
-            self._native_planes = native_planes
+            self._published = packet
+            self.status.frames = packet.sequence
             self.status.native_luma_available = native_planes is not None
             if native_planes is not None:
                 self.status.native_capture_width = int(native_planes[0].shape[1])
                 self.status.native_capture_height = int(native_planes[0].shape[0])
             self.status.consecutive_failures = 0
-            self.status.state = "streaming"
-            self.status.error = None
-            self._last_frame_at = time.monotonic()
-            # Wall clock alongside the monotonic stamp: a consumer reading
-            # frames over HTTP needs the capture moment on a shared clock to
-            # line vision up against robot telemetry, and deriving it from an
-            # age plus its own clock adds that client's skew.
-            self._last_frame_unix = time.time()
+            self.status.state, self.status.error = "streaming", None
             self._condition.notify_all()
+
+    def _detect_loop(self) -> None:
+        detector = make_tag_detector()
+        previous = 0
+        while not self._stop.is_set():
+            with self._condition:
+                self._condition.wait_for(lambda: self._stop.is_set() or self._published.sequence > previous, timeout=0.5)
+                if self._stop.is_set():
+                    return
+                packet = self._published
+            if packet.sequence <= previous:
+                continue
+            previous = packet.sequence
+            if packet.image is None or self._paused.is_set():
+                continue
+            if self._last_detect_at is not None and time.monotonic()-self._last_detect_at < self.detect_interval_s:
+                continue
+            capture = SimpleNamespace(detection_gray=None if packet.native_planes is None else packet.native_planes[0])
+            try:
+                corners, size = detect_tags_at_best_resolution(capture, packet.image, detector)
+            except Exception as error:
+                with self._condition:
+                    self.status.detection_error = str(error)
+                continue
+            with self._condition:
+                if self._stop.is_set():
+                    return
+                if self._paused.is_set():
+                    continue
+                self.status.detection_error = None
+                self._tag_corners = corners
+                self.status.tag_ids = sorted(corners)
+                self.status.detect_width, self.status.detect_height = size
+                self._detection_source = packet
+                self._last_detect_at = time.monotonic()
 
     def _set_waiting(self, message: str, state: str = "waiting") -> None:
         with self._condition:
             self.status.state = state
+            self.status.native_luma_available = False
             self.status.error = message
-            self._jpeg = placeholder_jpeg(self.index, message)
+            placeholder = placeholder_jpeg(self.index, message)
+            self._published = PublishedFrame(placeholder, placeholder, None, None, None, self.status.frames, None, None, None, "unavailable")
             self._condition.notify_all()
 
     def _open(self) -> Any | None:
@@ -675,7 +721,6 @@ class CameraWorker:
         return cap
 
     def _run(self) -> None:
-        detector = make_tag_detector()
         while not self._stop.is_set():
             if self._paused.is_set():
                 # No device is held here, so say so and idle. Reported as a
@@ -699,6 +744,7 @@ class CameraWorker:
                 if self._paused.is_set():
                     break
                 ok, frame = cap.read()
+                received_unix, received_monotonic = time.time(), time.monotonic()
                 if not ok or frame is None:
                     self.status.consecutive_failures += 1
                     if self.status.consecutive_failures >= 3:
@@ -722,7 +768,10 @@ class CameraWorker:
                 now = time.monotonic()
                 if now < next_output_at:
                     continue
-                next_output_at = now + 1.0 / self.output_fps
+                # Advance the deadline rather than resetting it after every
+                # arrival: small input jitter must not halve an equal-rate feed.
+                interval = 1.0 / self.output_fps
+                next_output_at = max(next_output_at, now - interval) + interval
 
                 if self.rotate_180:
                     frame = cv2.rotate(frame, cv2.ROTATE_180)
@@ -730,34 +779,22 @@ class CameraWorker:
                 raw_ok, raw_encoded = cv2.imencode(
                     ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 95]
                 )
-                due = (
-                    self.detect_interval_s <= 0.0
-                    or self._last_detect_at is None
-                    or now - self._last_detect_at >= self.detect_interval_s
-                )
-                if due:
-                    tag_corners, detect_size = detect_tags_at_best_resolution(
-                        cap, frame, detector
-                    )
-                    self.status.detect_width, self.status.detect_height = detect_size
-                    self._last_detect_corners = tag_corners
-                    self._last_detect_at = now
+                if self.native_avfoundation:
+                    native = cap.native_packet()
+                    if native is None:
+                        raise RuntimeError("native capture returned a frame without receipt provenance")
+                    native_planes = native.planes
+                    received_unix, received_monotonic = native.received_unix, native.received_monotonic
+                    timestamp_source = native.timestamp_source
+                    capture_sequence = native.sequence
                 else:
-                    # Reuse the last detection only to keep the reported tag
-                    # list steady. It is deliberately not drawn: overlaying
-                    # boxes computed from an older frame puts them visibly
-                    # wrong as soon as anything moves, which is worse than no
-                    # boxes because it looks authoritative.
-                    tag_corners = self._last_detect_corners
-                annotated, tag_ids = annotate_tag_corners(
-                    frame,
-                    tag_corners if due else {},
-                    self.index,
-                    capture_clock_text(),
-                    label_tag_ids=sorted(tag_corners),
-                )
-                if not due:
-                    tag_ids = sorted(tag_corners)
+                    native_planes = None
+                    timestamp_source = "opencv-read-receipt"
+                    capture_sequence = None
+                with self._condition:
+                    tag_ids = list(self.status.tag_ids)
+                annotated, _ = annotate_tag_corners(frame.copy(), {}, self.index,
+                    capture_clock_text(received_unix), label_tag_ids=tag_ids)
                 # Downscale after annotating so the overlay keeps its
                 # proportions, and only for the browser copy: /snapshot and
                 # /raw-stream stay at full processing resolution.
@@ -766,21 +803,9 @@ class CameraWorker:
                     ".jpg", preview, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality]
                 )
                 if raw_ok and ok:
-                    native_planes = (
-                        cap.native_planes()
-                        if self.native_avfoundation
-                        and hasattr(cap, "native_planes")
-                        else None
-                    )
-                    self._publish(
-                        raw_encoded.tobytes(),
-                        encoded.tobytes(),
-                        tag_ids,
-                        tag_corners,
-                        native_planes,
-                    )
-                    with self._condition:
-                        self._preview_frame = preview
+                    self._publish(raw_encoded.tobytes(), encoded.tobytes(),
+                        native_planes, received_unix=received_unix, received_monotonic=received_monotonic,
+                        timestamp_source=timestamp_source, preview=preview, image=frame, capture_sequence=capture_sequence)
 
                 elapsed = time.monotonic() - sample_started
                 if elapsed >= 2.0:
@@ -1152,7 +1177,7 @@ async function update() {
     document.getElementById('summary').textContent = `status error: ${e}`;
   }
 }
-// Each frame carries its capture time in the pixels. Comparing that with
+// Each frame carries its host receipt time in the pixels. Comparing that with
 // this clock is the only honest measure of what a viewer actually sees: it
 // includes the encode, the socket, the tunnel, the proxy and the browser's
 // own decode, none of which any server-side age field can observe.
@@ -1161,7 +1186,7 @@ function updateLatencyClock() {
   const stamp = now.toTimeString().slice(0, 8) + '.' +
     String(now.getMilliseconds()).padStart(3, '0');
   document.getElementById('latency-clock').textContent =
-    `browser clock ${stamp} — subtract the "captured" time burned into each frame to read true end-to-end lag`;
+    `browser clock ${stamp} — subtract the "received" time burned into each frame to estimate host-to-browser lag`;
 }
 updateLatencyClock(); setInterval(updateLatencyClock, 100);
 update(); setInterval(update, 1000); setInterval(updatePose, 1000);
@@ -1342,9 +1367,7 @@ class StreamHandler(BaseHTTPRequestHandler):
                 width = max(120, min(4096, int(requested))) if requested else None
             except ValueError:
                 width = None
-            body = worker.preview_jpeg(width)
-            frames = worker.status.frames
-            age = worker.frame_age_s()
+            body, frame_headers = worker.frame_response("preview", width)
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "image/jpeg")
             # Every URL carries a unique timestamp, so a short cache lifetime
@@ -1354,11 +1377,8 @@ class StreamHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "private, max-age=5")
             # Freshness travels with the image, so a caller can tell a live
             # frame from a stalled camera without a second request.
-            self.send_header("X-Frame-Age-Seconds", "unknown" if age is None else f"{age:.3f}")
-            self.send_header("X-Frame-Sequence", str(frames))
-            captured = worker.captured_unix()
-            if captured is not None:
-                self.send_header("X-Frame-Captured-Unix", f"{captured:.6f}")
+            for name, value in frame_headers.items():
+                self.send_header(name, value)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -1370,10 +1390,12 @@ class StreamHandler(BaseHTTPRequestHandler):
             except (ValueError, StopIteration):
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
-            body = worker.raw_snapshot()
+            body, frame_headers = worker.frame_response("raw")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "image/jpeg")
             self.send_header("Cache-Control", "no-store")
+            for name, value in frame_headers.items():
+                self.send_header(name, value)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -1385,16 +1407,16 @@ class StreamHandler(BaseHTTPRequestHandler):
             except (ValueError, StopIteration):
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
-            snapshot = worker.native_luma_snapshot()
+            snapshot = worker.frame_response("luma")
             if snapshot is None:
                 self.send_error(HTTPStatus.NOT_FOUND, "native luma unavailable")
                 return
-            body, width, height = snapshot
+            body, frame_headers = snapshot
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "image/png")
             self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Frame-Width", str(width))
-            self.send_header("X-Frame-Height", str(height))
+            for name, value in frame_headers.items():
+                self.send_header(name, value)
             self.send_header("X-Pixel-Format", "Y8-video-range-from-NV12")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -1407,17 +1429,17 @@ class StreamHandler(BaseHTTPRequestHandler):
             except (ValueError, StopIteration):
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
-            snapshot = worker.native_nv12_snapshot()
+            snapshot = worker.frame_response("nv12")
             if snapshot is None:
                 self.send_error(HTTPStatus.NOT_FOUND, "native NV12 unavailable")
                 return
-            body, width, height = snapshot
+            body, frame_headers = snapshot
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Disposition", f'attachment; filename="camera-{index}.nv12"')
-            self.send_header("X-Frame-Width", str(width))
-            self.send_header("X-Frame-Height", str(height))
+            for name, value in frame_headers.items():
+                self.send_header(name, value)
             self.send_header("X-Pixel-Format", "NV12-video-range")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -1456,9 +1478,14 @@ class StreamHandler(BaseHTTPRequestHandler):
         previous_frames = -1
         try:
             while True:
-                jpeg, previous_frames = worker.wait_for_frame(previous_frames, raw=raw)
+                packet = worker.wait_for_packet(previous_frames)
+                previous_frames = packet.sequence
+                jpeg = packet.raw_jpeg if raw else packet.jpeg
                 self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n")
-                self.wfile.write(f"Content-Length: {len(jpeg)}\r\n\r\n".encode())
+                self.wfile.write(f"Content-Length: {len(jpeg)}\r\n".encode())
+                for name, value in packet.headers().items():
+                    self.wfile.write(f"{name}: {value}\r\n".encode())
+                self.wfile.write(b"\r\n")
                 self.wfile.write(jpeg)
                 self.wfile.write(b"\r\n")
         except (BrokenPipeError, ConnectionResetError):

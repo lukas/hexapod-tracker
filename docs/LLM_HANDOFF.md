@@ -342,8 +342,15 @@ at 14 fps. Autofocus is the likely cause and has not been confirmed. Do not
 read a gap here as the bus problem described above; check
 `reconnects`/`last_frame_age_s` per camera before concluding anything. A
 reconnect can also silently renegotiate a smaller capture mode -- this camera
-came back at 1280x720 once after a mid-session replug -- so check `native_*`
-in `/status.json` after touching the cabling.
+came back at 1280x720 once after a mid-session replug. The native adapter now
+keeps the selected size fixed for each capture session. Wrong-size startup
+buffers are discarded during the existing first-read timeout (6 seconds by
+default), allowing the post-start format reapply to settle. After the first
+matching frame, any size change rejects the session immediately: status is
+`mode_mismatch`, frame/pose availability is cleared, and the existing reconnect
+path reopens the requested mode. A later matching callback cannot clear that
+session's fault. This retires silent adoption of changed image geometry;
+frame-rate, focus, and intrinsic-calibration validity remain separate checks.
 
 One OV9281 is physically mounted rotated about 90 degrees. `--rotate-180` is
 the only rotation the server offers, so a 90-degree mount cannot be corrected

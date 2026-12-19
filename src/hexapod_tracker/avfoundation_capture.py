@@ -147,6 +147,9 @@ class AVFoundationYuvCapture:
         self._delegate: Any | None = None
         self._queue: Any | None = None
         self._released = False
+        self._selected_image_size_px: tuple[int, int] | None = None
+        self._startup_mode_mismatch: str | None = None
+        self.mode_error: str | None = None
 
         self.capture_image_size_px: tuple[int, int] | None = None
         self.image_size_px: tuple[int, int] | None = None
@@ -245,6 +248,7 @@ class AVFoundationYuvCapture:
             )
         for size in self.preferred_sizes:
             if size in formats:
+                self._selected_image_size_px = size
                 self.capture_image_size_px = size
                 rate, selected = min(formats[size], key=lambda item: abs(item[0] - self.fps))
                 self.fps = rate
@@ -411,6 +415,39 @@ class AVFoundationYuvCapture:
         with self._condition:
             self._condition.notify_all()
 
+    def _accept_frame_size(self, width: int, height: int) -> bool:
+        """Keep the selected geometry fixed for this capture session.
+
+        Photo presets can deliver another mode while the post-start format
+        reapply settles. Discard those buffers within the existing first-read
+        timeout. After one matching frame, any size change is a session fault;
+        neither a queued old frame nor a later matching buffer clears it.
+        """
+        with self._condition:
+            if self.mode_error is not None:
+                return False
+            expected = self._selected_image_size_px
+            if expected is None:
+                raise RuntimeError("native frame arrived before format selection")
+            if (width, height) == expected:
+                self._startup_mode_mismatch = None
+                return True
+            message = (
+                f"camera {self.stable_id or self.index} native mode mismatch: "
+                f"selected {expected[0]}x{expected[1]}, received {width}x{height}; "
+                "frames rejected. Reopen the camera with the requested "
+                "--capture-size and verify its mode before using calibration"
+            )
+            if self._sequence == 0:
+                self._startup_mode_mismatch = message
+            else:
+                self.mode_error = self.last_error = message
+                self._latest_packet = None
+                # Keep the packet already returned by read() pinned: its
+                # consumer may still be encoding that valid, coherent frame.
+                self._condition.notify_all()
+            return False
+
     def _accept_sample_buffer(self, sample_buffer: Any) -> None:
         received_unix, received_monotonic = time.time(), time.monotonic()
         pixel_buffer = CM.CMSampleBufferGetImageBuffer(sample_buffer)
@@ -423,6 +460,8 @@ class AVFoundationYuvCapture:
 
             width = int(Quartz.CVPixelBufferGetWidth(pixel_buffer))
             height = int(Quartz.CVPixelBufferGetHeight(pixel_buffer))
+            if not self._accept_frame_size(width, height):
+                return
             y_stride = int(
                 Quartz.CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 0)
             )
@@ -497,6 +536,9 @@ class AVFoundationYuvCapture:
         self._ensure_thread()
         deadline = time.monotonic() + self.frame_timeout_s
         with self._condition:
+            if self.mode_error is not None:
+                self.last_error = self.mode_error
+                return False, None
             while (
                 self._sequence <= self._read_sequence
                 and not self._released
@@ -504,11 +546,20 @@ class AVFoundationYuvCapture:
             ):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
+                    if self._startup_mode_mismatch is not None:
+                        self.mode_error = self.last_error = (
+                            self._startup_mode_mismatch
+                            + f" (startup did not settle within {self.frame_timeout_s:g}s)"
+                        )
+                        return False, None
                     self.last_error = (
                         f"camera {self.index} produced no native 420v frame"
                     )
                     return False, None
                 self._condition.wait(remaining)
+            if self.mode_error is not None:
+                self.last_error = self.mode_error
+                return False, None
             if self._latest_packet is None or self._sequence <= self._read_sequence:
                 return False, None
             self._read_sequence = self._sequence
